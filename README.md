@@ -2,6 +2,9 @@
 
 Small-Business Loan Portfolio Analysis
 
+Capstone Video:
+https://youtu.be/qZR67S3Ib9o
+
 How to run it:
 Install Python 3, then run: pip install pandas matplotlib reportlab
 Keep capstone_finance.csv inside the data/ folder.
