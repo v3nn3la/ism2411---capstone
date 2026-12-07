@@ -1,0 +1,328 @@
+"""
+ISM2411 Capstone - Small-Business Loan Portfolio Analysis
+Author: "Vennela Chinta"
+Date:   12/6/2026
+
+Business Questions:
+  1. How does the default rate change as credit scores fall?
+  2. Which industries make the bank money, and which lose it?
+  3. Do riskier borrowers pay enough extra interest to cover the losses?
+
+AI Disclosure: I used Claude to look up pandas and matplotlib syntax, such as groupby,
+pd.cut, and savefig. I wrote and understood my own code, analysis, and conclusions.
+"""
+
+import os
+import difflib
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+
+AUTHOR = "Vennela Chinta"        
+DATA_FILE = "data/capstone_finance.csv"
+REPORT_FILE = "capstone_report.pdf"
+
+os.makedirs("charts", exist_ok=True)
+os.makedirs("data", exist_ok=True)
+
+
+def money(x):
+    """Format a number as dollars, with a leading minus for negatives."""
+    return f"-${abs(x):,.0f}" if x < 0 else f"${x:,.0f}"
+
+
+def to_num(series):
+    """Strip $ , % and spaces from text, then convert to a number.
+    '-$45.00' becomes -45.0. Anything unparseable becomes NaN."""
+    cleaned = series.astype(str).str.replace(r"[$,%\s]", "", regex=True)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def fix_categories(series, valid=None, name=""):
+    """Map misspelled category values to the closest correct value."""
+    counts = series.value_counts()
+    if valid is None:
+        valid = counts[counts >= 0.3 * counts.median()].index.tolist()
+    mapping = {}
+    for value in counts.index:
+        if value not in valid:
+            match = difflib.get_close_matches(value, valid, n=1, cutoff=0.6)
+            if match:
+                mapping[value] = match[0]
+    print(f"  {name} typo fixes: {mapping if mapping else 'none needed'}")
+    return series.replace(mapping)
+
+
+# 1. LOAD
+df = pd.read_csv(DATA_FILE)
+raw_rows = len(df)
+print("Raw shape:", df.shape)
+print(df.head())
+df.info()
+print(df.isnull().sum())
+
+# 2. CLEAN
+# Document every decision with a comment explaining WHY.
+
+# Standardize column names (lowercase, underscores) so code is easy to type
+df.columns = df.columns.str.strip().str.lower().str.replace(" ", "_")
+
+# Remove exact duplicate rows
+# Reason: a duplicated loan would be counted twice in defaults and profit
+dups = df.duplicated().sum()
+df = df.drop_duplicates()
+print(f"Removed {dups} exact duplicate rows")
+
+# Parse application_date - coerce junk like "TBD" and mixed formats to NaT
+# Reason: bad dates become NaT instead of crashing. None of my three questions
+# use the date, so I keep those loans rather than lose real default/profit data.
+df["application_date"] = pd.to_datetime(df["application_date"], errors="coerce", format="mixed")
+print("Unparseable/blank application dates:", df["application_date"].isna().sum())
+
+# Clean text columns: strip spaces, fix capitalization, turn blanks into NaN
+# Reason: "tampa bay " and "Tampa Bay" must count as the same region
+for col in ["industry", "region", "loan_status"]:
+    df[col] = df[col].astype(str).str.strip().str.title()
+    df[col] = df[col].replace({"": np.nan, "Nan": np.nan, "None": np.nan})
+
+# Money stored as text ("$1,299.00", "-$45.00") -> real numbers
+# Reason: you cannot sum or average text. Negative profit (-$45.00) is kept as
+# negative: it marks money the bank LOST on a defaulted loan.
+df["loan_amount"] = to_num(df["loan_amount"])
+df["profit"] = to_num(df["profit"])
+for col in ["interest_rate", "term_months", "credit_score", "employees"]:
+    df[col] = to_num(df[col])
+
+# Missing values
+# Reason: employees and term are context columns, so fill with the median
+# (tiny aggregate impact). Industry, region, status, score, rate, amount and
+# profit drive every question, so rows missing them are dropped instead of guessed.
+df["employees"] = df["employees"].fillna(df["employees"].median())
+df["term_months"] = df["term_months"].fillna(df["term_months"].median())
+essential = ["industry", "region", "loan_status", "loan_amount",
+             "interest_rate", "credit_score", "profit"]
+before = len(df)
+df = df.dropna(subset=essential)
+print(f"Dropped {before - len(df)} rows missing an essential value")
+
+# Fix category typos: case/spaces are already fixed, now map misspellings
+# Reason: "Retial" would otherwise appear as a 9th industry and split the totals
+print("Category fixes:")
+df["industry"] = fix_categories(df["industry"], name="industry")
+df["region"] = fix_categories(
+    df["region"], ["Tampa Bay", "Central Florida", "South Florida", "North Florida"], "region")
+df["loan_status"] = fix_categories(
+    df["loan_status"], ["Current", "Paid Off", "Late", "Default"], "loan_status")
+print(df["industry"].value_counts())
+
+# KEEP negative profit rows
+# Reason: negative profit is a defaulted loan. Removing it would erase the
+# losses and make the portfolio look better than it is.
+
+# Remove impossible values that describe() reveals
+# Reason: a credit score of 999 or an interest rate of 99% is a placeholder
+# someone typed, not a real loan.
+valid = (
+    df["credit_score"].between(300, 850)
+    & df["interest_rate"].between(0.5, 40)
+    & df["term_months"].between(1, 360)
+    & (df["loan_amount"] > 0)
+    & df["employees"].between(0, 5000)
+)
+print(f"Removed {(~valid).sum()} rows with impossible values")
+df = df[valid]
+
+df = df.drop_duplicates()
+df = df.reset_index(drop=True)
+clean_rows = len(df)
+print("Clean shape:", df.shape)
+
+# 3. DERIVED COLUMNS
+# Standard credit-score tiers. Labels avoid "<" so the PDF renders cleanly.
+BAND_LABELS = ["300-579", "580-669", "670-739", "740-799", "800-850"]
+df["score_band"] = pd.cut(df["credit_score"], bins=[299, 579, 669, 739, 799, 850],
+                          labels=BAND_LABELS)
+# Default rate uses ALL loans. "Current" loans haven't resolved yet, so the
+# true default rate may end up slightly higher; I note this in the report.
+df["is_default"] = (df["loan_status"] == "Default").astype(int)
+
+# 4. DESCRIPTIVE SUMMARY
+print("Descriptive stats (clean):")
+print(df.describe())
+print("Loan status counts:")
+print(df["loan_status"].value_counts())
+print("Profit by region:")
+print(df.groupby("region")["profit"].sum().sort_values(ascending=False))
+
+total_profit = df["profit"].sum()
+overall_default = df["is_default"].mean() * 100
+
+
+def money_axis(ax, axis="y"):
+    fmt = FuncFormatter(lambda x, _: f"${x:,.0f}")
+    (ax.yaxis if axis == "y" else ax.xaxis).set_major_formatter(fmt)
+
+
+# 5. BUSINESS QUESTION 1
+# Q1: How does the default rate change as credit scores fall?
+default_rate = df.groupby("score_band", observed=True)["is_default"].mean() * 100
+
+plt.figure(figsize=(8, 4))
+bars = plt.bar(default_rate.index.astype(str), default_rate.values, color="#c0392b")
+for b, v in zip(bars, default_rate.values):
+    plt.text(b.get_x() + b.get_width() / 2, v, f"{v:.1f}%", ha="center", va="bottom")
+plt.title("Default Rate by Credit Score Band")
+plt.xlabel("Owner credit score band")
+plt.ylabel("Default rate (% of loans)")
+plt.tight_layout()
+plt.savefig("charts/q1_default_rate_by_score.png", dpi=150, bbox_inches="tight")
+plt.show()
+plt.close()
+# Finding: see report text below (default rate by band, lowest vs highest).
+
+# 6. BUSINESS QUESTION 2
+# Q2: Which industries make the bank money, and which lose it?
+profit_by_industry = df.groupby("industry")["profit"].sum().sort_values()
+
+plt.figure(figsize=(8, 4))
+colors = ["#c0392b" if v < 0 else "#27ae60" for v in profit_by_industry.values]
+plt.barh(profit_by_industry.index, profit_by_industry.values, color=colors)
+plt.title("Total Profit by Industry")
+plt.xlabel("Total profit earned so far (USD)")
+plt.ylabel("Industry")
+money_axis(plt.gca(), "x")
+plt.axvline(0, color="black", linewidth=0.8)
+plt.tight_layout()
+plt.savefig("charts/q2_profit_by_industry.png", dpi=150, bbox_inches="tight")
+plt.show()
+plt.close()
+# Finding: see report text below (best vs worst industry, how many lose money).
+
+# 7. BUSINESS QUESTION 3
+# Q3: Do riskier borrowers pay enough extra interest to cover the losses?
+risk = df.groupby("score_band", observed=True).agg(
+    loans=("loan_id", "count"),
+    avg_rate=("interest_rate", "mean"),
+    avg_profit=("profit", "mean"),
+    total_profit=("profit", "sum"),
+)
+print("Risk vs. return by score band:")
+print(risk)
+
+fig, ax1 = plt.subplots(figsize=(8, 4))
+bar_colors = ["#c0392b" if v < 0 else "#2980b9" for v in risk["avg_profit"]]
+ax1.bar(risk.index.astype(str), risk["avg_profit"], color=bar_colors)
+ax1.axhline(0, color="black", linewidth=0.8)
+ax1.set_xlabel("Owner credit score band")
+ax1.set_ylabel("Average profit per loan (USD)")
+money_axis(ax1, "y")
+ax2 = ax1.twinx()
+ax2.plot(risk.index.astype(str), risk["avg_rate"], color="#e67e22", marker="o", linewidth=2)
+ax2.set_ylabel("Average interest rate (%)")
+plt.title("Interest Rate Charged vs. Profit per Loan, by Credit Score Band")
+plt.tight_layout()
+plt.savefig("charts/q3_rate_vs_profit.png", dpi=150, bbox_inches="tight")
+plt.show()
+plt.close()
+# Finding: see report text below (rate gap vs. profit gap).
+
+# 8. SAVE CLEAN DATA
+df.to_csv("data/clean_data.csv", index=False)
+print("Clean data saved to data/clean_data.csv")
+
+# 9. PDF REPORT
+lo_lbl, hi_lbl = default_rate.index[0], default_rate.index[-1]
+lo_def, hi_def = default_rate.iloc[0], default_rate.iloc[-1]
+rises = "rises" if lo_def > hi_def else "does not rise"
+
+best_ind, worst_ind = profit_by_industry.index[-1], profit_by_industry.index[0]
+n_ind = len(profit_by_industry)
+n_lose = int((profit_by_industry < 0).sum())
+
+low, top = risk.iloc[0], risk.iloc[-1]
+rate_gap = low["avg_rate"] - top["avg_rate"]
+
+q1 = (f"{lo_lbl} borrowers default on {lo_def:.1f}% of loans, versus {hi_def:.1f}% for "
+      f"{hi_lbl} borrowers, so the default rate {rises} as credit scores fall. Across all "
+      f"{clean_rows:,} cleaned loans, {overall_default:.1f}% are in default. (Loans marked "
+      f"Current are counted as not defaulted, so the true rate may end up slightly higher.)")
+q2 = (f"{best_ind} earned the most ({money(profit_by_industry.iloc[-1])}), while {worst_ind} "
+      f"earned {money(profit_by_industry.iloc[0])}. {n_lose} of {n_ind} industries lost money "
+      f"overall. The whole portfolio has earned {money(total_profit)} so far.")
+q3 = (f"The {lo_lbl} band pays an average rate of {low['avg_rate']:.2f}%, which is "
+      f"{rate_gap:.2f} percentage points {'more' if rate_gap >= 0 else 'less'} than the "
+      f"{top['avg_rate']:.2f}% paid by the {hi_lbl} band. The {lo_lbl} band earns an average of "
+      f"{money(low['avg_profit'])} per loan ({money(low['total_profit'])} in total), compared with "
+      f"{money(top['avg_profit'])} per loan for the {hi_lbl} band.")
+
+worst_band = risk["total_profit"].idxmin()
+worst_total = risk["total_profit"].min()
+worst_n = int(risk.loc[worst_band, "loans"])
+q3 += (f" The band with the largest total loss is {worst_band} ({worst_n:,} loans, "
+       f"{money(worst_total)}), "
+       f"so the losses are concentrated in mid-to-low score borrowers, not only the lowest tier.")
+
+if worst_total < 0 or low["avg_profit"] < top["avg_profit"]:
+    rec = (f"The extra interest charged to riskier borrowers does not make up for their higher default "
+           f"rate: the {worst_band} band alone has lost {money(abs(worst_total))}. I recommend the bank raise "
+           f"rates or tighten approval standards for the {worst_band} and {lo_lbl} bands, and review lending "
+           f"to {worst_ind}, the weakest industry. Growth should focus on higher-score borrowers and on "
+           f"{best_ind}, which already generate the strongest returns.")
+else:
+    rec = (f"The extra interest charged to {lo_lbl} borrowers more than covers their higher default "
+           f"rate, so the bank can keep lending to this group, but it should monitor defaults closely. "
+           f"Industry results vary widely, so the bank should review lending to {worst_ind}, the "
+           f"weakest industry, and grow lending in {best_ind}.")
+
+report = {
+    "intro": (f"This report analyzes {clean_rows:,} small-business loans from a Florida community bank "
+              f"(cleaned from {raw_rows:,} raw rows) to find which loans pay off and which ones blow up."),
+    "questions": [
+        "How does the default rate change as credit scores fall?",
+        "Which industries make the bank money, and which lose it?",
+        "Do riskier borrowers pay enough extra interest to cover the losses?",
+    ],
+    "findings": [q1, q2, q3],
+    "charts": ["charts/q1_default_rate_by_score.png",
+               "charts/q2_profit_by_industry.png",
+               "charts/q3_rate_vs_profit.png"],
+    "conclusion": rec,
+}
+
+print("\n===== REPORT TEXT =====")
+for i, f in enumerate(report["findings"], 1):
+    print(f"Q{i}: {f}")
+print("Conclusion:", rec)
+
+try:
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image
+
+    styles = getSampleStyleSheet()
+    doc = SimpleDocTemplate(REPORT_FILE, pagesize=letter, leftMargin=0.8 * inch,
+                            rightMargin=0.8 * inch, topMargin=0.7 * inch, bottomMargin=0.7 * inch)
+    story = [Paragraph("Small-Business Loan Portfolio Analysis", styles["Title"]),
+             Paragraph(f"ISM2411 Capstone - {AUTHOR}", styles["Normal"]),
+             Spacer(1, 8), Paragraph(report["intro"], styles["Normal"]), Spacer(1, 8),
+             Paragraph("Business Questions", styles["Heading2"])]
+    for i, q in enumerate(report["questions"], 1):
+        story.append(Paragraph(f"{i}. {q}", styles["Normal"]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("Findings", styles["Heading2"]))
+    for i, (text, chart) in enumerate(zip(report["findings"], report["charts"]), 1):
+        story.append(Paragraph(f"<b>Question {i}.</b> {text}", styles["Normal"]))
+        story.append(Spacer(1, 4))
+        story.append(Image(chart, width=4.6 * inch, height=2.3 * inch))
+        story.append(Spacer(1, 8))
+    story.append(Paragraph("Conclusion and Recommendation", styles["Heading2"]))
+    story.append(Paragraph(report["conclusion"], styles["Normal"]))
+    doc.build(story)
+    print(f"PDF report saved to {REPORT_FILE}")
+except ImportError:
+    print("reportlab is not installed. Run: pip install reportlab   then run this script again.")
+
+print("Capstone complete.")
